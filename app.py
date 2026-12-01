@@ -200,6 +200,24 @@ def base_ydl_opts() -> Dict:
     return opts
 
 
+def _http_get(url: str, timeout: int = 7, headers: Optional[Dict[str, str]] = None) -> Tuple[int, bytes]:
+    hdrs = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+        "Accept": "application/json,text/html,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    if headers:
+        hdrs.update(headers)
+    try:
+        from curl_cffi import requests as cf_req
+        r = cf_req.get(url, headers=hdrs, impersonate="chrome", timeout=timeout)
+        return r.status_code, r.content
+    except Exception:
+        req = urllib.request.Request(url, headers=hdrs)
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read()
+
+
 _INV_CACHE: Tuple[float, List[str]] = (0.0, [
     "https://yt.chocolatemoo53.com",
     "https://inv.nadeko.net",
@@ -212,26 +230,23 @@ def _get_invidious_hosts() -> List[str]:
     global _INV_CACHE
     now = time.time()
     ts, hosts = _INV_CACHE
-    if now - ts < 900 and hosts:
+    if now - ts < 900 and len(hosts) > 4:
         return hosts
     found: List[str] = ["https://yt.chocolatemoo53.com"]
     try:
-        req = urllib.request.Request(
-            "https://api.invidious.io/instances.json?sort_by=health",
-            headers={"User-Agent": "Mozilla/5.0"},
-        )
-        with urllib.request.urlopen(req, timeout=5) as r:
-            data = json.loads(r.read().decode("utf-8", "ignore"))
-        for entry in data:
-            if not isinstance(entry, list) or len(entry) < 2:
-                continue
-            domain, meta = entry[0], entry[1] or {}
-            if meta.get("type") == "https" and meta.get("api") is True and domain:
-                u = f"https://{domain.strip('/')}"
-                if u not in found:
-                    found.append(u)
-                if len(found) >= 8:
-                    break
+        st, raw = _http_get("https://api.invidious.io/instances.json?sort_by=health", timeout=5)
+        if st == 200:
+            data = json.loads(raw.decode("utf-8", "ignore"))
+            for entry in data:
+                if not isinstance(entry, list) or len(entry) < 2:
+                    continue
+                domain, meta = entry[0], entry[1] or {}
+                if meta.get("type") == "https" and domain:
+                    u = f"https://{domain.strip('/')}"
+                    if u not in found:
+                        found.append(u)
+                    if len(found) >= 10:
+                        break
     except Exception:
         pass
     for fallback in ("https://inv.nadeko.net", "https://invidious.nerdvpn.de", "https://yewtu.be"):
@@ -248,7 +263,6 @@ def _extract_yt_id(url_or_q: str) -> str:
     m = re.search(r"(?:v=|youtu\.be/|/shorts/|/live/|/embed/)([A-Za-z0-9_-]{11})", s)
     if m:
         return m.group(1)
-    # Fallback search via yt-dlp extract_flat to turn a search phrase into videoId
     try:
         so = base_ydl_opts()
         so.pop("cookiefile", None)
@@ -268,14 +282,13 @@ def _probe_stream_ok(url: str) -> bool:
     if not url:
         return False
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Range": "bytes=0-127"})
-        with urllib.request.urlopen(req, timeout=5) as r:
-            return r.status in (200, 206) and len(r.read(64)) > 0
+        st, body = _http_get(url, timeout=5, headers={"Range": "bytes=0-127"})
+        return st in (200, 206) and len(body) > 0
     except Exception:
         return False
 
 
-def extract_invidious_streams(url_or_q: str) -> Tuple[str, str, str, int, str]:
+def extract_invidious_streams(url_or_q: str, trace: Optional[List[str]] = None) -> Tuple[str, str, str, int, str]:
     vid = _extract_yt_id(url_or_q)
     if not vid:
         raise RuntimeError("Khong tim thay video ID YouTube")
@@ -283,14 +296,12 @@ def extract_invidious_streams(url_or_q: str) -> Tuple[str, str, str, int, str]:
     last_err: Optional[Exception] = None
     for host in _get_invidious_hosts():
         try:
-            req = urllib.request.Request(
-                f"{host}/api/v1/videos/{vid}",
-                headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"},
-            )
-            with urllib.request.urlopen(req, timeout=6) as r:
-                if r.status != 200:
-                    continue
-                d = json.loads(r.read().decode("utf-8", "ignore"))
+            st, raw = _http_get(f"{host}/api/v1/videos/{vid}", timeout=6)
+            if st != 200:
+                if trace is not None:
+                    trace.append(f"{host}: HTTP {st}")
+                continue
+            d = json.loads(raw.decode("utf-8", "ignore"))
             title = d.get("title") or "YouTube"
             duration = int(d.get("lengthSeconds") or 0)
             thumbs = d.get("videoThumbnails") or []
@@ -317,7 +328,6 @@ def extract_invidious_streams(url_or_q: str) -> Tuple[str, str, str, int, str]:
             if not v_cand:
                 v_cand = next((x for x in af if "video/" in (x.get("type") or "")), None)
 
-            # Check muxed 360p (itag 18) if adaptive missing
             if not (a_cand and v_cand) and fs:
                 mux = next((x for x in fs if str(x.get("itag")) == "18"), fs[0])
                 m_itag = str(mux.get("itag") or "")
@@ -327,6 +337,8 @@ def extract_invidious_streams(url_or_q: str) -> Tuple[str, str, str, int, str]:
                         return (title, candidate_u, candidate_u, duration, thumb)
 
             if not a_cand:
+                if trace is not None:
+                    trace.append(f"{host}: no audio format")
                 continue
 
             a_itag = str(a_cand.get("itag") or "")
@@ -342,8 +354,12 @@ def extract_invidious_streams(url_or_q: str) -> Tuple[str, str, str, int, str]:
             v_direct = (v_cand.get("url") if v_cand else "") or a_direct
             if _probe_stream_ok(a_direct):
                 return (title, v_direct, a_direct, duration, thumb)
+            if trace is not None:
+                trace.append(f"{host}: probe failed (af={len(af)}, fs={len(fs)})")
         except Exception as exc:
             last_err = exc
+            if trace is not None:
+                trace.append(f"{host}: {exc}")
             continue
     raise RuntimeError(str(last_err) if last_err else "Invidious fallback failed")
 
@@ -395,9 +411,10 @@ def api_diag():
     deno_path = shutil.which("deno")
 
     if c_arg == "invidious":
+        trace: List[str] = []
         try:
             t0 = time.time()
-            title, v_u, a_u, dur, _ = extract_invidious_streams(q)
+            title, v_u, a_u, dur, _ = extract_invidious_streams(q, trace=trace)
             return jsonify({
                 "ok": True,
                 "mode": "invidious",
@@ -406,9 +423,10 @@ def api_diag():
                 "dur": dur,
                 "v_url": v_u[:120],
                 "a_url": a_u[:120],
+                "trace": trace,
             })
         except Exception as exc:
-            return jsonify({"ok": False, "mode": "invidious", "err": str(exc)[:400]})
+            return jsonify({"ok": False, "mode": "invidious", "err": str(exc)[:400], "trace": trace})
 
     logs: List[str] = []
 
