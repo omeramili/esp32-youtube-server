@@ -478,24 +478,22 @@ def api_diag():
             net = ["-user_agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/134.0.0.0"]
             if wp:
                 net = ["-http_proxy", wp, *net]
-            s_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            s_sock.bind(("127.0.0.1", 0))
-            s_sock.listen(1)
-            s_sock.settimeout(12.0)
-            vp = s_sock.getsockname()[1]
+            v_r, v_w = os.pipe()
             v_tot = [0]
+            v_err = [""]
             def _r():
                 try:
-                    c, _ = s_sock.accept()
-                    c.settimeout(2.0)
                     while True:
-                        b = c.recv(4096)
+                        b = os.read(v_r, 4096)
                         if not b: break
                         v_tot[0] += len(b)
-                    c.close()
                 except Exception as ex:
-                    v_tot[0] = -1
-            threading.Thread(target=_r, daemon=True).start()
+                    v_err[0] = str(ex)
+                finally:
+                    try: os.close(v_r)
+                    except Exception: pass
+            t_r = threading.Thread(target=_r, daemon=True)
+            t_r.start()
             cmd = [
                 FFMPEG_BIN, "-hide_banner", "-loglevel", "warning",
                 "-t", "4", "-readrate", "1.15", *net, "-i", v_u,
@@ -503,18 +501,21 @@ def api_diag():
                 "-map", "1:a:0", "-ac", "1", "-ar", "22050", "-f", "s16le", "pipe:1",
                 "-map", "0:v:0", "-vf", f"scale={SCREEN_W}:{SCREEN_H}:force_original_aspect_ratio=increase,crop={SCREEN_W}:{SCREEN_H},setsar=1",
                 "-r", "10", "-pix_fmt", "yuvj420p", "-q:v", "11", "-f", "image2pipe", "-vcodec", "mjpeg",
-                f"tcp://127.0.0.1:{vp}",
+                f"pipe:{v_w}",
             ]
-            pr = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
-            s_sock.close()
+            pr = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=(v_w,))
+            os.close(v_w)
+            out_b, err_b = pr.communicate(timeout=25)
+            t_r.join(timeout=2)
             return jsonify({
                 "ok": pr.returncode == 0,
                 "rc": pr.returncode,
-                "pcm_bytes": len(pr.stdout),
-                "tcp_jpg_bytes": v_tot[0],
+                "pcm_bytes": len(out_b),
+                "pipe_jpg_bytes": v_tot[0],
+                "v_err": v_err[0],
                 "v_url": v_u[:100],
                 "a_url": a_u[:100],
-                "stderr": pr.stderr.decode("utf-8", "ignore")[-500:],
+                "stderr": err_b.decode("utf-8", "ignore")[-500:],
             })
         except Exception as exc:
             return jsonify({"ok": False, "err": str(exc)[:400]})
@@ -802,6 +803,8 @@ def stream_muxed():
         jpg_queue: "queue.Queue[bytes]" = queue.Queue(maxsize=12)
         stop_evt = threading.Event()
         srv_sock: Optional[socket.socket] = None
+        v_r_fd: Optional[int] = None
+        v_w_fd: Optional[int] = None
         proc: Optional[subprocess.Popen] = None
 
         try:
@@ -817,63 +820,93 @@ def stream_muxed():
                     *ss_args, *net_args, "-i", a_url,
                     "-vn", "-ac", "1", "-ar", "22050", "-f", "s16le", "pipe:1",
                 ]
+                pass_fds: Tuple[int, ...] = ()
             else:
-                srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                srv_sock.bind(("127.0.0.1", 0))
-                srv_sock.listen(1)
-                srv_sock.settimeout(1.0)
-                v_port = srv_sock.getsockname()[1]
+                def _push_jpg_bytes(buf: bytearray, chunk: bytes) -> None:
+                    buf.extend(chunk)
+                    while True:
+                        soi = buf.find(b"\xff\xd8")
+                        if soi < 0:
+                            if len(buf) > 1:
+                                del buf[:-1]
+                            break
+                        if soi > 0:
+                            del buf[:soi]
+                        eoi = buf.find(b"\xff\xd9", 2)
+                        if eoi < 0:
+                            break
+                        frame = bytes(buf[: eoi + 2])
+                        del buf[: eoi + 2]
+                        if 64 < len(frame) <= 4088:
+                            if jpg_queue.full():
+                                try:
+                                    jpg_queue.get_nowait()
+                                except queue.Empty:
+                                    pass
+                            jpg_queue.put_nowait(frame)
 
-                def _video_reader_loop(listener: socket.socket) -> None:
-                    conn = None
-                    try:
-                        while not stop_evt.is_set() and conn is None:
-                            try:
-                                conn, _ = listener.accept()
-                            except socket.timeout:
-                                continue
-                        if conn is None:
-                            return
-                        conn.settimeout(1.0)
+                if os.name == "posix":
+                    v_r_fd, v_w_fd = os.pipe()
+                    v_out_target = f"pipe:{v_w_fd}"
+                    pass_fds = (v_w_fd,)
+
+                    def _video_pipe_loop(r_fd: int) -> None:
                         buf = bytearray()
-                        while not stop_evt.is_set():
-                            try:
-                                chunk = conn.recv(4096)
+                        try:
+                            while not stop_evt.is_set():
+                                chunk = os.read(r_fd, 4096)
                                 if not chunk:
                                     break
-                                buf.extend(chunk)
-                                while True:
-                                    soi = buf.find(b"\xff\xd8")
-                                    if soi < 0:
-                                        if len(buf) > 1:
-                                            del buf[:-1]
-                                        break
-                                    if soi > 0:
-                                        del buf[:soi]
-                                    eoi = buf.find(b"\xff\xd9", 2)
-                                    if eoi < 0:
-                                        break
-                                    frame = bytes(buf[: eoi + 2])
-                                    del buf[: eoi + 2]
-                                    if 64 < len(frame) <= 4088:
-                                        if jpg_queue.full():
-                                            try:
-                                                jpg_queue.get_nowait()
-                                            except queue.Empty:
-                                                pass
-                                        jpg_queue.put_nowait(frame)
-                            except socket.timeout:
-                                continue
-                    except Exception:
-                        pass
-                    finally:
-                        if conn:
+                                _push_jpg_bytes(buf, chunk)
+                        except Exception:
+                            pass
+                        finally:
                             try:
-                                conn.close()
+                                os.close(r_fd)
                             except Exception:
                                 pass
 
-                threading.Thread(target=_video_reader_loop, args=(srv_sock,), daemon=True).start()
+                    threading.Thread(target=_video_pipe_loop, args=(v_r_fd,), daemon=True).start()
+                    v_r_fd = None  # owned by thread
+                else:
+                    srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    srv_sock.bind(("127.0.0.1", 0))
+                    srv_sock.listen(1)
+                    srv_sock.settimeout(1.0)
+                    v_port = srv_sock.getsockname()[1]
+                    v_out_target = f"tcp://127.0.0.1:{v_port}"
+                    pass_fds = ()
+
+                    def _video_reader_loop(listener: socket.socket) -> None:
+                        conn = None
+                        try:
+                            while not stop_evt.is_set() and conn is None:
+                                try:
+                                    conn, _ = listener.accept()
+                                except socket.timeout:
+                                    continue
+                            if conn is None:
+                                return
+                            conn.settimeout(1.0)
+                            buf = bytearray()
+                            while not stop_evt.is_set():
+                                try:
+                                    chunk = conn.recv(4096)
+                                    if not chunk:
+                                        break
+                                    _push_jpg_bytes(buf, chunk)
+                                except socket.timeout:
+                                    continue
+                        except Exception:
+                            pass
+                        finally:
+                            if conn:
+                                try:
+                                    conn.close()
+                                except Exception:
+                                    pass
+
+                    threading.Thread(target=_video_reader_loop, args=(srv_sock,), daemon=True).start()
 
                 vf_str = f"scale={SCREEN_W}:{SCREEN_H}:force_original_aspect_ratio=increase,crop={SCREEN_W}:{SCREEN_H},setsar=1"
                 if v_url == a_url:
@@ -883,7 +916,7 @@ def stream_muxed():
                         "-map", "0:a:0", "-ac", "1", "-ar", "22050", "-f", "s16le", "pipe:1",
                         "-map", "0:v:0", "-vf", vf_str, "-r", str(fps),
                         "-pix_fmt", "yuvj420p", "-q:v", "11", "-f", "image2pipe", "-vcodec", "mjpeg",
-                        f"tcp://127.0.0.1:{v_port}",
+                        v_out_target,
                     ]
                 else:
                     ff_cmd = [
@@ -893,16 +926,24 @@ def stream_muxed():
                         "-map", "1:a:0", "-ac", "1", "-ar", "22050", "-f", "s16le", "pipe:1",
                         "-map", "0:v:0", "-vf", vf_str, "-r", str(fps),
                         "-pix_fmt", "yuvj420p", "-q:v", "11", "-f", "image2pipe", "-vcodec", "mjpeg",
-                        f"tcp://127.0.0.1:{v_port}",
+                        v_out_target,
                     ]
 
-            proc = subprocess.Popen(
-                ff_cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                bufsize=16384,
-                creationflags=CREATE_NO_WINDOW,
-            )
+            popen_kw = {
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.DEVNULL,
+                "bufsize": 16384,
+                "creationflags": CREATE_NO_WINDOW,
+            }
+            if pass_fds:
+                popen_kw["pass_fds"] = pass_fds
+            proc = subprocess.Popen(ff_cmd, **popen_kw)
+            if v_w_fd is not None:
+                try:
+                    os.close(v_w_fd)
+                except Exception:
+                    pass
+                v_w_fd = None
 
             pred = 0
             idx = 0
