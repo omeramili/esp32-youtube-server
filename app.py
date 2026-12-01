@@ -617,7 +617,15 @@ def extract_media_streams(url_or_q: str) -> Tuple[str, str, str, int, str]:
     )
     has_cookie = os.path.isfile(COOKIE_PATH) and os.path.getsize(COOKIE_PATH) > 32
 
-    # Thu lan luot: (1) yt-dlp (co bgutil PO token + cookies neu co), (2) mweb/tv khong cookies, (3) Invidious proxy fallback
+    # Khi chua nap cookies, thu Invidious truoc (chi ~3s, khong bi chan bot 429/403); khi co cookies uu tien yt-dlp
+    if not has_cookie:
+        try:
+            res = extract_invidious_streams(url_or_q)
+            STREAM_CACHE[target] = (time.time(), res)
+            return res
+        except Exception:
+            pass
+
     attempts: List[Dict] = []
     if has_cookie:
         o1 = base_ydl_opts()
@@ -764,14 +772,20 @@ def stream_muxed():
                 srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                 srv_sock.bind(("127.0.0.1", 0))
                 srv_sock.listen(1)
-                srv_sock.settimeout(8.0)
+                srv_sock.settimeout(1.0)
                 v_port = srv_sock.getsockname()[1]
 
                 def _video_reader_loop(listener: socket.socket) -> None:
                     conn = None
                     try:
-                        conn, _ = listener.accept()
-                        conn.settimeout(2.0)
+                        while not stop_evt.is_set() and conn is None:
+                            try:
+                                conn, _ = listener.accept()
+                            except socket.timeout:
+                                continue
+                        if conn is None:
+                            return
+                        conn.settimeout(1.0)
                         buf = bytearray()
                         while not stop_evt.is_set():
                             try:
@@ -782,7 +796,8 @@ def stream_muxed():
                                 while True:
                                     soi = buf.find(b"\xff\xd8")
                                     if soi < 0:
-                                        buf.clear()
+                                        if len(buf) > 1:
+                                            del buf[:-1]
                                         break
                                     if soi > 0:
                                         del buf[:soi]
