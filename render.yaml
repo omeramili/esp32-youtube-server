@@ -1,0 +1,6 @@
+services:
+  - type: web
+    name: esp32-youtube-server
+    runtime: docker
+    plan: free
+    autoDeploy: true

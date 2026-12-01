@@ -1,0 +1,545 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+ESP32 YouTube Free Cloud Transcoder Server
+Chạy miễn phí 24/7 trên Hugging Face Spaces (Docker) / Render / Koyeb hoặc chạy nội bộ trên PC.
+Chức năng:
+  - GET  /               : Trang kiểm tra trạng thái & nạp cookies.txt (nếu cần vượt bot YouTube)
+  - GET  /api/search     : Tìm kiếm bài hát YouTube trả về JSON gọn nhẹ cho Web điện thoại / ESP32
+  - GET  /api/resolve    : Lấy tiêu đề chuẩn + link từ URL hoặc từ khóa bất kỳ
+  - GET  /stream         : Trả về luồng nhị phân 'YTFR' trộn sẵn Hình (160x80 JPEG) + Tiếng (22050Hz IMA-ADPCM)
+"""
+
+import array
+import os
+import queue
+import shutil
+import socket
+import struct
+import subprocess
+import threading
+import unicodedata
+from typing import Dict, Iterator, List, Optional, Tuple
+
+from flask import Flask, Response, jsonify, request
+import yt_dlp
+
+app = Flask(__name__)
+
+SCREEN_W = 160
+SCREEN_H = 80
+
+MAGIC = b"YTFR"
+PKT_JPEG = 0x01
+PKT_AUDIO_ADPCM = 0x03
+PKT_CMD = 0x10
+
+COOKIE_PATH = os.environ.get("YT_COOKIE_FILE", "/tmp/yt_data/cookies.txt")
+ADMIN_PIN = os.environ.get("ADMIN_PIN", "")
+CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+if os.environ.get("YT_COOKIES") and not os.path.isfile(COOKIE_PATH):
+    os.makedirs(os.path.dirname(COOKIE_PATH), exist_ok=True)
+    with open(COOKIE_PATH, "w", encoding="utf-8") as _cf:
+        _cf.write(os.environ["YT_COOKIES"])
+
+
+def find_ffmpeg() -> str:
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    for cand in (r"K:\ffmpeg\bin\ffmpeg.exe", r"C:\ffmpeg\bin\ffmpeg.exe"):
+        if os.path.isfile(cand):
+            return cand
+    return "ffmpeg"
+
+
+FFMPEG_BIN = find_ffmpeg()
+
+# Bảng chuẩn IMA-ADPCM (khớp 100% từng bit với bộ giải mã C++ trên ESP32)
+INDEX_TABLE = (-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8)
+STEP_TABLE = (
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17,
+    19, 21, 23, 25, 28, 31, 34, 37, 41, 45,
+    50, 55, 60, 66, 73, 80, 88, 97, 107, 118,
+    130, 143, 157, 173, 190, 209, 230, 253, 279, 307,
+    337, 371, 408, 449, 494, 544, 598, 658, 724, 796,
+    876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066,
+    2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358,
+    5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899,
+    15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
+)
+
+
+def encode_ima_adpcm_block(pcm_s16le: bytes, pred: int, idx: int) -> Tuple[bytes, int, int]:
+    """Mã hóa mảng PCM 16-bit signed LE (số mẫu chẵn) sang gói IMA-ADPCM có header 4-byte."""
+    samples = array.array("h")
+    samples.frombytes(pcm_s16le)
+    if sys_big_endian := (array.array("H", [1]).tobytes() == b"\x00\x01"):
+        samples.byteswap()
+
+    n = len(samples)
+    if n % 2 == 1:
+        samples.append(samples[-1] if n > 0 else 0)
+        n += 1
+
+    header = struct.pack("<hBB", pred, idx, 0)
+    out = bytearray(n // 2)
+    step_tbl = STEP_TABLE
+    idx_tbl = INDEX_TABLE
+
+    oi = 0
+    for i in range(0, n, 2):
+        # Sample chẵn -> low nibble
+        s0 = samples[i]
+        step = step_tbl[idx]
+        diff = s0 - pred
+        if diff < 0:
+            sign = 8
+            diff = -diff
+        else:
+            sign = 0
+        code = 0
+        vpdiff = step >> 3
+        if diff >= step:
+            code |= 4
+            diff -= step
+            vpdiff += step
+        step >>= 1
+        if diff >= step:
+            code |= 2
+            diff -= step
+            vpdiff += step
+        step >>= 1
+        if diff >= step:
+            code |= 1
+            vpdiff += step
+        pred = (pred - vpdiff) if sign else (pred + vpdiff)
+        if pred > 32767:
+            pred = 32767
+        elif pred < -32768:
+            pred = -32768
+        nib0 = code | sign
+        idx += idx_tbl[nib0]
+        if idx < 0:
+            idx = 0
+        elif idx > 88:
+            idx = 88
+
+        # Sample lẻ -> high nibble
+        s1 = samples[i + 1]
+        step = step_tbl[idx]
+        diff = s1 - pred
+        if diff < 0:
+            sign = 8
+            diff = -diff
+        else:
+            sign = 0
+        code = 0
+        vpdiff = step >> 3
+        if diff >= step:
+            code |= 4
+            diff -= step
+            vpdiff += step
+        step >>= 1
+        if diff >= step:
+            code |= 2
+            diff -= step
+            vpdiff += step
+        step >>= 1
+        if diff >= step:
+            code |= 1
+            vpdiff += step
+        pred = (pred - vpdiff) if sign else (pred + vpdiff)
+        if pred > 32767:
+            pred = 32767
+        elif pred < -32768:
+            pred = -32768
+        nib1 = code | sign
+        idx += idx_tbl[nib1]
+        if idx < 0:
+            idx = 0
+        elif idx > 88:
+            idx = 88
+
+        out[oi] = nib0 | (nib1 << 4)
+        oi += 1
+
+    return header + bytes(out), pred, idx
+
+
+def make_packet(pkt_type: int, payload: bytes) -> bytes:
+    return MAGIC + struct.pack("<BH", pkt_type, len(payload)) + payload
+
+
+def to_ascii_vn(text: str) -> str:
+    if not text:
+        return ""
+    text = text.replace("đ", "d").replace("Đ", "D")
+    norm = unicodedata.normalize("NFD", text)
+    s = "".join(ch for ch in norm if unicodedata.category(ch) != "Mn")
+    return "".join(ch if 0x20 <= ord(ch) <= 0x7E else " " for ch in s).strip()
+
+
+def base_ydl_opts() -> Dict:
+    opts: Dict = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "socket_timeout": 12,
+    }
+    if os.path.isfile(COOKIE_PATH) and os.path.getsize(COOKIE_PATH) > 32:
+        opts["cookiefile"] = COOKIE_PATH
+    return opts
+
+
+@app.after_request
+def add_cors_headers(resp: Response) -> Response:
+    resp.headers["Access-Control-Allow-Origin"] = "*"
+    resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+    resp.headers["Access-Control-Allow-Headers"] = "Content-Type"
+    return resp
+
+
+@app.route("/", methods=["GET"])
+def index_page() -> str:
+    has_cookie = os.path.isfile(COOKIE_PATH) and os.path.getsize(COOKIE_PATH) > 32
+    return f"""<!doctype html>
+<html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ESP32 YouTube Cloud Server</title>
+<style>
+body{{background:#121212;color:#eee;font-family:system-ui,sans-serif;max-width:640px;margin:24px auto;padding:0 16px}}
+.card{{background:#1e1e1e;border:1px solid #333;border-radius:12px;padding:16px;margin-bottom:16px}}
+input,textarea,button{{width:100%;box-sizing:border-box;padding:10px;border-radius:8px;border:1px solid #444;background:#2a2a2a;color:#fff;margin-top:8px}}
+button{{background:#cc0000;border:none;font-weight:bold;cursor:pointer}}
+.ok{{color:#69f0ae}}
+</style></head><body>
+<div class="card">
+  <h2>📺 ESP32 YouTube Cloud Server</h2>
+  <p class="ok">● Trạng thái: Đang hoạt động sẵn sàng</p>
+  <p>Cookies YouTube: <b>{"Đã nạp" if has_cookie else "Chưa nạp (Tùy chọn)"}</b></p>
+  <p><small>Copy địa chỉ trang web này dán vào ô <b>Cloud Server URL</b> trong trang cài đặt của ESP32.</small></p>
+</div>
+<div class="card">
+  <h3>🍪 Nạp cookies.txt (Chỉ cần nếu YouTube chặn IP Cloud)</h3>
+  <form method="POST" action="/api/cookies">
+    <input name="pin" type="password" placeholder="Mã PIN quản trị (nếu có đặt ADMIN_PIN)">
+    <textarea name="cookies" rows="5" placeholder="# Netscape HTTP Cookie File..."></textarea>
+    <button type="submit">Lưu Cookies</button>
+  </form>
+</div>
+</body></html>"""
+
+
+@app.route("/api/cookies", methods=["POST"])
+def save_cookies():
+    pin = (request.form.get("pin") or "").strip()
+    if ADMIN_PIN and pin != ADMIN_PIN:
+        return "Sai ADMIN_PIN!", 403
+    content = request.form.get("cookies") or ""
+    os.makedirs(os.path.dirname(COOKIE_PATH), exist_ok=True)
+    with open(COOKIE_PATH, "w", encoding="utf-8") as f:
+        f.write(content)
+    return '<meta http-equiv="refresh" content="1;url=/">Đã lưu cookies.txt thành công!'
+
+
+@app.route("/api/search", methods=["GET"])
+def api_search():
+    q = (request.args.get("q") or "").strip()
+    limit = min(15, max(1, int(request.args.get("limit") or 8)))
+    if not q:
+        return jsonify({"ok": False, "error": "Missing query"}), 400
+
+    opts = base_ydl_opts()
+    opts["extract_flat"] = True
+    opts["skip_download"] = True
+
+    try:
+        items: List[Dict] = []
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(f"ytsearch{limit}:{q}", download=False)
+            for it in info.get("entries") or []:
+                if not it:
+                    continue
+                vid = it.get("id") or ""
+                url = it.get("url") or (f"https://www.youtube.com/watch?v={vid}" if vid else "")
+                if url and not url.startswith("http"):
+                    url = f"https://www.youtube.com/watch?v={vid}"
+                title = it.get("title") or "YouTube Video"
+                items.append({
+                    "id": vid,
+                    "title": title,
+                    "ascii_title": to_ascii_vn(title)[:48],
+                    "url": url,
+                    "channel": it.get("uploader") or it.get("channel") or "",
+                    "duration": int(it.get("duration") or 0),
+                })
+        return jsonify({"ok": True, "items": items})
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 500
+
+
+@app.route("/api/resolve", methods=["GET"])
+def api_resolve():
+    q = (request.args.get("q") or "").strip()
+    if not q:
+        return jsonify({"ok": False, "error": "Missing q"}), 400
+
+    target = q if (q.startswith("http://") or q.startswith("https://") or "youtu" in q) else f"ytsearch1:{q}"
+    opts = base_ydl_opts()
+    opts["extract_flat"] = True
+    opts["skip_download"] = True
+
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(target, download=False)
+            if "entries" in info:
+                entries = [e for e in (info.get("entries") or []) if e]
+                if not entries:
+                    return jsonify({"ok": False, "error": "Not found"}), 404
+                info = entries[0]
+            vid = info.get("id") or ""
+            url = info.get("webpage_url") or info.get("url") or (f"https://www.youtube.com/watch?v={vid}" if vid else q)
+            if vid and not url.startswith("http"):
+                url = f"https://www.youtube.com/watch?v={vid}"
+            title = info.get("title") or "YouTube Video"
+            return jsonify({
+                "ok": True,
+                "id": vid,
+                "title": title,
+                "ascii_title": to_ascii_vn(title)[:48],
+                "url": url,
+                "duration": int(info.get("duration") or 0),
+            })
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 500
+
+
+def extract_media_streams(url_or_q: str) -> Tuple[str, str, str, int, str]:
+    target = url_or_q.strip()
+    if not (target.startswith("http://") or target.startswith("https://") or "youtu" in target):
+        target = f"ytsearch1:{target}"
+
+    opts = base_ydl_opts()
+    opts["format"] = (
+        "best[height<=360][acodec!=none][vcodec!=none]/"
+        "best[height<=480][acodec!=none][vcodec!=none]/"
+        "bestvideo[height<=360]+bestaudio/best"
+    )
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(target, download=False)
+        if "entries" in info:
+            entries = [e for e in (info.get("entries") or []) if e]
+            if not entries:
+                raise RuntimeError("Video not found")
+            info = entries[0]
+
+        title = info.get("title") or "YouTube"
+        duration = int(info.get("duration") or 0)
+        thumb = info.get("thumbnail") or ""
+        if "requested_formats" in info and info["requested_formats"]:
+            rf = info["requested_formats"]
+            v_url = rf[0].get("url", "")
+            a_url = rf[1].get("url", v_url) if len(rf) > 1 else v_url
+        else:
+            v_url = info.get("url", "")
+            a_url = v_url
+        return title, v_url, a_url, duration, thumb
+
+
+def fetch_thumbnail_jpeg(thumb_url: str) -> Optional[bytes]:
+    if not thumb_url:
+        return None
+    cmd = [
+        FFMPEG_BIN, "-hide_banner", "-loglevel", "error",
+        "-i", thumb_url,
+        "-vf", f"scale={SCREEN_W}:{SCREEN_H}:force_original_aspect_ratio=increase,crop={SCREEN_W}:{SCREEN_H}",
+        "-frames:v", "1",
+        "-pix_fmt", "yuvj420p",
+        "-q:v", "6",
+        "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
+    ]
+    try:
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=6, creationflags=CREATE_NO_WINDOW)
+        if res.returncode == 0 and res.stdout.startswith(b"\xff\xd8"):
+            return res.stdout
+    except Exception:
+        pass
+    return None
+
+
+@app.route("/stream", methods=["GET"])
+def stream_muxed():
+    q = (request.args.get("url") or request.args.get("q") or "").strip()
+    fps = min(20, max(6, int(request.args.get("fps") or 12)))
+    vmode = (request.args.get("vmode") or "video").strip().lower()  # "video" or "audio"
+    start_sec = max(0.0, float(request.args.get("ss") or 0.0))
+
+    if not q:
+        return "Missing url", 400
+
+    try:
+        title, v_url, a_url, duration, thumb_url = extract_media_streams(q)
+    except Exception as exc:
+        err_pkt = make_packet(PKT_CMD, f"ERR:{to_ascii_vn(str(exc))[:40]}".encode("utf-8"))
+        return Response(err_pkt, mimetype="application/octet-stream")
+
+    ascii_title = to_ascii_vn(title)[:48]
+
+    def generate() -> Iterator[bytes]:
+        yield make_packet(PKT_CMD, f"TITLE:{ascii_title}".encode("utf-8"))
+        yield make_packet(PKT_CMD, f"DUR:{duration}".encode("utf-8"))
+
+        ss_args = ["-ss", f"{start_sec:.1f}"] if start_sec > 0.2 else []
+        net_args = ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"]
+
+        jpg_queue: "queue.Queue[bytes]" = queue.Queue(maxsize=6)
+        stop_evt = threading.Event()
+        srv_sock: Optional[socket.socket] = None
+        proc: Optional[subprocess.Popen] = None
+
+        try:
+            if vmode == "audio":
+                # Chế độ siêu tiết kiệm sóng: gửi ảnh bìa màu 160x80 + luồng nhạc ADPCM
+                thumb_jpg = fetch_thumbnail_jpeg(thumb_url)
+                if thumb_jpg and len(thumb_jpg) < 16000:
+                    yield make_packet(PKT_JPEG, thumb_jpg)
+
+                ff_cmd = [
+                    FFMPEG_BIN, "-hide_banner", "-loglevel", "error",
+                    *ss_args, *net_args, "-i", a_url,
+                    "-vn", "-ac", "1", "-ar", "22050", "-f", "s16le", "pipe:1",
+                ]
+            else:
+                srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                srv_sock.bind(("127.0.0.1", 0))
+                srv_sock.listen(1)
+                srv_sock.settimeout(8.0)
+                v_port = srv_sock.getsockname()[1]
+
+                def _video_reader_loop(listener: socket.socket) -> None:
+                    conn = None
+                    try:
+                        conn, _ = listener.accept()
+                        conn.settimeout(2.0)
+                        buf = bytearray()
+                        while not stop_evt.is_set():
+                            try:
+                                chunk = conn.recv(4096)
+                                if not chunk:
+                                    break
+                                buf.extend(chunk)
+                                while True:
+                                    soi = buf.find(b"\xff\xd8")
+                                    if soi < 0:
+                                        buf.clear()
+                                        break
+                                    if soi > 0:
+                                        del buf[:soi]
+                                    eoi = buf.find(b"\xff\xd9", 2)
+                                    if eoi < 0:
+                                        break
+                                    frame = bytes(buf[: eoi + 2])
+                                    del buf[: eoi + 2]
+                                    if 64 < len(frame) <= 15000:
+                                        if jpg_queue.full():
+                                            try:
+                                                jpg_queue.get_nowait()
+                                            except queue.Empty:
+                                                pass
+                                        jpg_queue.put_nowait(frame)
+                            except socket.timeout:
+                                continue
+                    except Exception:
+                        pass
+                    finally:
+                        if conn:
+                            try:
+                                conn.close()
+                            except Exception:
+                                pass
+
+                threading.Thread(target=_video_reader_loop, args=(srv_sock,), daemon=True).start()
+
+                vf_str = f"scale={SCREEN_W}:{SCREEN_H}:force_original_aspect_ratio=increase,crop={SCREEN_W}:{SCREEN_H},setsar=1"
+                if v_url == a_url:
+                    ff_cmd = [
+                        FFMPEG_BIN, "-hide_banner", "-loglevel", "error",
+                        *ss_args, *net_args, "-i", v_url,
+                        "-map", "0:a:0", "-ac", "1", "-ar", "22050", "-f", "s16le", "pipe:1",
+                        "-map", "0:v:0", "-vf", vf_str, "-r", str(fps),
+                        "-pix_fmt", "yuvj420p", "-q:v", "8", "-f", "image2pipe", "-vcodec", "mjpeg",
+                        f"tcp://127.0.0.1:{v_port}",
+                    ]
+                else:
+                    ff_cmd = [
+                        FFMPEG_BIN, "-hide_banner", "-loglevel", "error",
+                        *ss_args, *net_args, "-i", v_url,
+                        *ss_args, *net_args, "-i", a_url,
+                        "-map", "1:a:0", "-ac", "1", "-ar", "22050", "-f", "s16le", "pipe:1",
+                        "-map", "0:v:0", "-vf", vf_str, "-r", str(fps),
+                        "-pix_fmt", "yuvj420p", "-q:v", "8", "-f", "image2pipe", "-vcodec", "mjpeg",
+                        f"tcp://127.0.0.1:{v_port}",
+                    ]
+
+            proc = subprocess.Popen(
+                ff_cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                bufsize=16384,
+                creationflags=CREATE_NO_WINDOW,
+            )
+
+            pred = 0
+            idx = 0
+            # 2204 samples @ 22050 Hz = ~100ms per audio block (4408 bytes PCM -> 1106 bytes ADPCM)
+            AUDIO_CHUNK_BYTES = 4408
+            blocks_sent = 0
+            thumb_repeat_bytes = fetch_thumbnail_jpeg(thumb_url) if vmode == "audio" else None
+
+            stdout = proc.stdout
+            while stdout is not None:
+                pcm = stdout.read(AUDIO_CHUNK_BYTES)
+                if not pcm:
+                    break
+                if len(pcm) < 4:
+                    break
+                adpcm_payload, pred, idx = encode_ima_adpcm_block(pcm, pred, idx)
+                yield make_packet(PKT_AUDIO_ADPCM, adpcm_payload)
+                blocks_sent += 1
+
+                if vmode == "audio":
+                    if thumb_repeat_bytes and blocks_sent % 50 == 0 and len(thumb_repeat_bytes) < 16000:
+                        yield make_packet(PKT_JPEG, thumb_repeat_bytes)
+                else:
+                    # Đẩy các khung hình JPEG tương ứng với mốc thời gian này (tối đa 3 khung/lần)
+                    pushed = 0
+                    while pushed < 3:
+                        try:
+                            jframe = jpg_queue.get_nowait()
+                            yield make_packet(PKT_JPEG, jframe)
+                            pushed += 1
+                        except queue.Empty:
+                            break
+
+            yield make_packet(PKT_CMD, b"EOF")
+        finally:
+            stop_evt.set()
+            if proc is not None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            if srv_sock is not None:
+                try:
+                    srv_sock.close()
+                except Exception:
+                    pass
+
+    return Response(generate(), mimetype="application/octet-stream")
+
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", "7860"))
+    print(f"[CLOUD-SERVER] Chay tai http://0.0.0.0:{port}")
+    app.run(host="0.0.0.0", port=port, threaded=True)
