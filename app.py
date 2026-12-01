@@ -471,6 +471,54 @@ def api_diag():
         except Exception as exc:
             return jsonify({"ok": False, "mode": "invidious", "warp": get_warp_proxy(), "err": str(exc)[:400], "trace": trace})
 
+    if c_arg == "stream":
+        try:
+            title, v_u, a_u, dur, _ = extract_media_streams(q)
+            wp = get_warp_proxy()
+            net = ["-user_agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/134.0.0.0"]
+            if wp:
+                net = ["-http_proxy", wp, *net]
+            s_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s_sock.bind(("127.0.0.1", 0))
+            s_sock.listen(1)
+            s_sock.settimeout(12.0)
+            vp = s_sock.getsockname()[1]
+            v_tot = [0]
+            def _r():
+                try:
+                    c, _ = s_sock.accept()
+                    c.settimeout(2.0)
+                    while True:
+                        b = c.recv(4096)
+                        if not b: break
+                        v_tot[0] += len(b)
+                    c.close()
+                except Exception as ex:
+                    v_tot[0] = -1
+            threading.Thread(target=_r, daemon=True).start()
+            cmd = [
+                FFMPEG_BIN, "-hide_banner", "-loglevel", "warning",
+                "-t", "4", "-readrate", "1.15", *net, "-i", v_u,
+                "-t", "4", "-readrate", "1.15", *net, "-i", a_u,
+                "-map", "1:a:0", "-ac", "1", "-ar", "22050", "-f", "s16le", "pipe:1",
+                "-map", "0:v:0", "-vf", f"scale={SCREEN_W}:{SCREEN_H}:force_original_aspect_ratio=increase,crop={SCREEN_W}:{SCREEN_H},setsar=1",
+                "-r", "10", "-pix_fmt", "yuvj420p", "-q:v", "11", "-f", "image2pipe", "-vcodec", "mjpeg",
+                f"tcp://127.0.0.1:{vp}",
+            ]
+            pr = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
+            s_sock.close()
+            return jsonify({
+                "ok": pr.returncode == 0,
+                "rc": pr.returncode,
+                "pcm_bytes": len(pr.stdout),
+                "tcp_jpg_bytes": v_tot[0],
+                "v_url": v_u[:100],
+                "a_url": a_u[:100],
+                "stderr": pr.stderr.decode("utf-8", "ignore")[-500:],
+            })
+        except Exception as exc:
+            return jsonify({"ok": False, "err": str(exc)[:400]})
+
     logs: List[str] = []
 
     class CapLog:
@@ -744,13 +792,14 @@ def stream_muxed():
         ss_args = ["-ss", f"{start_sec:.1f}"] if start_sec > 0.2 else []
         wp = get_warp_proxy()
         net_args = [
+            "-readrate", "1.15",
             "-user_agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
             "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
         ]
         if wp:
             net_args = ["-http_proxy", wp, *net_args]
 
-        jpg_queue: "queue.Queue[bytes]" = queue.Queue(maxsize=6)
+        jpg_queue: "queue.Queue[bytes]" = queue.Queue(maxsize=12)
         stop_evt = threading.Event()
         srv_sock: Optional[socket.socket] = None
         proc: Optional[subprocess.Popen] = None
@@ -886,6 +935,13 @@ def stream_muxed():
                             pushed += 1
                         except queue.Empty:
                             break
+
+            if not eff_audio_only:
+                for _ in range(12):
+                    try:
+                        yield make_packet(PKT_JPEG, jpg_queue.get_nowait())
+                    except queue.Empty:
+                        break
 
             yield make_packet(PKT_CMD, b"EOF")
         finally:
