@@ -235,20 +235,41 @@ button{{background:#cc0000;border:none;font-weight:bold;cursor:pointer}}
 @app.route("/api/diag", methods=["GET"])
 def api_diag():
     q = (request.args.get("q") or "https://www.youtube.com/watch?v=jNQXAC9IVRw").strip()
-    c_arg = (request.args.get("client") or "android_vr").strip()
+    c_arg = (request.args.get("client") or "default").strip()
+    use_cookie = (request.args.get("cookie") or "1") == "1"
     has_cookie = os.path.isfile(COOKIE_PATH) and os.path.getsize(COOKIE_PATH) > 32
     deno_path = shutil.which("deno")
+
+    logs: List[str] = []
+
+    class CapLog:
+        def debug(self, msg):
+            logs.append(str(msg))
+        def warning(self, msg):
+            logs.append("WARN: " + str(msg))
+        def error(self, msg):
+            logs.append("ERR: " + str(msg))
+
     opts = base_ydl_opts()
     opts["quiet"] = False
     opts["verbose"] = True
-    if c_arg != "default":
+    opts["logger"] = CapLog()
+    opts["remote_components"] = ["ejs:github"]
+    if not use_cookie:
         opts.pop("cookiefile", None)
+    if c_arg != "default":
         opts["extractor_args"] = {"youtube": {"player_client": [c_arg]}}
     res = {}
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(q, download=False)
-            res = {"ok": True, "title": info.get("title"), "formats": len(info.get("formats") or [])}
+            fmts = info.get("formats") or []
+            res = {
+                "ok": True,
+                "title": info.get("title"),
+                "formats": len(fmts),
+                "sample": [(f.get("format_id"), f.get("ext"), f.get("vcodec"), f.get("acodec")) for f in fmts[:5]],
+            }
     except Exception as exc:
         res = {"ok": False, "err": str(exc)[:400]}
     return jsonify({
@@ -257,6 +278,7 @@ def api_diag():
         "has_cookie": has_cookie,
         "client": c_arg,
         "result": res,
+        "logs": logs[-35:],
     })
 
 
