@@ -1025,18 +1025,15 @@ def stream_muxed():
                     if thumb_repeat_bytes and blocks_sent % 50 == 0 and len(thumb_repeat_bytes) < 4088:
                         yield make_packet(PKT_JPEG, thumb_repeat_bytes)
                 else:
-                    # Đẩy các khung hình JPEG tương ứng với mốc thời gian này (tối đa 3 khung/lần)
-                    pushed = 0
-                    while pushed < 3:
-                        try:
-                            jframe = jpg_queue.get_nowait()
-                            yield make_packet(PKT_JPEG, jframe)
-                            pushed += 1
-                        except queue.Empty:
-                            break
+                    # Chi day toi da 1 khung JPEG moi goi am thanh de goi TLS luon nho (<4KB) cho ESP32 BearSSL
+                    try:
+                        jframe = jpg_queue.get_nowait()
+                        yield make_packet(PKT_JPEG, jframe)
+                    except queue.Empty:
+                        pass
 
             if not eff_audio_only:
-                for _ in range(12):
+                for _ in range(6):
                     try:
                         yield make_packet(PKT_JPEG, jpg_queue.get_nowait())
                     except queue.Empty:
