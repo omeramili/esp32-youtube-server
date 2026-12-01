@@ -11,8 +11,10 @@ Chức năng:
 """
 
 import array
+import json
 import os
 import queue
+import re
 import shutil
 import socket
 import struct
@@ -20,6 +22,8 @@ import subprocess
 import threading
 import time
 import unicodedata
+import urllib.parse
+import urllib.request
 from typing import Dict, Iterator, List, Optional, Tuple
 
 from flask import Flask, Response, jsonify, request
@@ -187,11 +191,161 @@ def base_ydl_opts() -> Dict:
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
-        "socket_timeout": 12,
+        "socket_timeout": 10,
+        "remote_components": ["ejs:github"],
+        "js_runtimes": {"deno": {}},
     }
     if os.path.isfile(COOKIE_PATH) and os.path.getsize(COOKIE_PATH) > 32:
         opts["cookiefile"] = COOKIE_PATH
     return opts
+
+
+_INV_CACHE: Tuple[float, List[str]] = (0.0, [
+    "https://yt.chocolatemoo53.com",
+    "https://inv.nadeko.net",
+    "https://invidious.nerdvpn.de",
+    "https://yewtu.be",
+])
+
+
+def _get_invidious_hosts() -> List[str]:
+    global _INV_CACHE
+    now = time.time()
+    ts, hosts = _INV_CACHE
+    if now - ts < 900 and hosts:
+        return hosts
+    found: List[str] = ["https://yt.chocolatemoo53.com"]
+    try:
+        req = urllib.request.Request(
+            "https://api.invidious.io/instances.json?sort_by=health",
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
+        with urllib.request.urlopen(req, timeout=5) as r:
+            data = json.loads(r.read().decode("utf-8", "ignore"))
+        for entry in data:
+            if not isinstance(entry, list) or len(entry) < 2:
+                continue
+            domain, meta = entry[0], entry[1] or {}
+            if meta.get("type") == "https" and meta.get("api") is True and domain:
+                u = f"https://{domain.strip('/')}"
+                if u not in found:
+                    found.append(u)
+                if len(found) >= 8:
+                    break
+    except Exception:
+        pass
+    for fallback in ("https://inv.nadeko.net", "https://invidious.nerdvpn.de", "https://yewtu.be"):
+        if fallback not in found:
+            found.append(fallback)
+    _INV_CACHE = (now, found)
+    return found
+
+
+def _extract_yt_id(url_or_q: str) -> str:
+    s = url_or_q.strip()
+    if re.fullmatch(r"[A-Za-z0-9_-]{11}", s):
+        return s
+    m = re.search(r"(?:v=|youtu\.be/|/shorts/|/live/|/embed/)([A-Za-z0-9_-]{11})", s)
+    if m:
+        return m.group(1)
+    # Fallback search via yt-dlp extract_flat to turn a search phrase into videoId
+    try:
+        so = base_ydl_opts()
+        so.pop("cookiefile", None)
+        so["extract_flat"] = True
+        so["skip_download"] = True
+        with yt_dlp.YoutubeDL(so) as ydl:
+            info = ydl.extract_info(f"ytsearch1:{s}", download=False)
+            entries = [e for e in (info.get("entries") or []) if e]
+            if entries and entries[0].get("id"):
+                return str(entries[0]["id"])
+    except Exception:
+        pass
+    return ""
+
+
+def _probe_stream_ok(url: str) -> bool:
+    if not url:
+        return False
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Range": "bytes=0-127"})
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return r.status in (200, 206) and len(r.read(64)) > 0
+    except Exception:
+        return False
+
+
+def extract_invidious_streams(url_or_q: str) -> Tuple[str, str, str, int, str]:
+    vid = _extract_yt_id(url_or_q)
+    if not vid:
+        raise RuntimeError("Khong tim thay video ID YouTube")
+
+    last_err: Optional[Exception] = None
+    for host in _get_invidious_hosts():
+        try:
+            req = urllib.request.Request(
+                f"{host}/api/v1/videos/{vid}",
+                headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=6) as r:
+                if r.status != 200:
+                    continue
+                d = json.loads(r.read().decode("utf-8", "ignore"))
+            title = d.get("title") or "YouTube"
+            duration = int(d.get("lengthSeconds") or 0)
+            thumbs = d.get("videoThumbnails") or []
+            thumb = thumbs[0].get("url", "") if thumbs else f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
+            if thumb.startswith("/"):
+                thumb = f"{host}{thumb}"
+
+            af = d.get("adaptiveFormats") or []
+            fs = d.get("formatStreams") or []
+
+            a_cand = None
+            for pref_itag in ("140", "139", "251", "249"):
+                a_cand = next((x for x in af if str(x.get("itag")) == pref_itag), None)
+                if a_cand:
+                    break
+            if not a_cand:
+                a_cand = next((x for x in af if "audio/" in (x.get("type") or "")), None)
+
+            v_cand = None
+            for pref_itag in ("160", "133", "134", "278", "242", "243"):
+                v_cand = next((x for x in af if str(x.get("itag")) == pref_itag), None)
+                if v_cand:
+                    break
+            if not v_cand:
+                v_cand = next((x for x in af if "video/" in (x.get("type") or "")), None)
+
+            # Check muxed 360p (itag 18) if adaptive missing
+            if not (a_cand and v_cand) and fs:
+                mux = next((x for x in fs if str(x.get("itag")) == "18"), fs[0])
+                m_itag = str(mux.get("itag") or "")
+                proxy_u = f"{host}/latest_version?id={vid}&itag={m_itag}&local=true" if m_itag else ""
+                for candidate_u in (proxy_u, mux.get("url") or ""):
+                    if _probe_stream_ok(candidate_u):
+                        return (title, candidate_u, candidate_u, duration, thumb)
+
+            if not a_cand:
+                continue
+
+            a_itag = str(a_cand.get("itag") or "")
+            v_itag = str(v_cand.get("itag") or "") if v_cand else ""
+            a_proxy = f"{host}/latest_version?id={vid}&itag={a_itag}&local=true" if a_itag else ""
+            v_proxy = f"{host}/latest_version?id={vid}&itag={v_itag}&local=true" if v_itag else ""
+
+            if a_proxy and _probe_stream_ok(a_proxy):
+                v_final = v_proxy if (v_proxy and _probe_stream_ok(v_proxy)) else (v_cand.get("url") or a_proxy if v_cand else a_proxy)
+                return (title, v_final, a_proxy, duration, thumb)
+
+            a_direct = a_cand.get("url") or ""
+            v_direct = (v_cand.get("url") if v_cand else "") or a_direct
+            if _probe_stream_ok(a_direct):
+                return (title, v_direct, a_direct, duration, thumb)
+        except Exception as exc:
+            last_err = exc
+            continue
+    raise RuntimeError(str(last_err) if last_err else "Invidious fallback failed")
 
 
 @app.after_request
@@ -240,6 +394,22 @@ def api_diag():
     has_cookie = os.path.isfile(COOKIE_PATH) and os.path.getsize(COOKIE_PATH) > 32
     deno_path = shutil.which("deno")
 
+    if c_arg == "invidious":
+        try:
+            t0 = time.time()
+            title, v_u, a_u, dur, _ = extract_invidious_streams(q)
+            return jsonify({
+                "ok": True,
+                "mode": "invidious",
+                "elapsed": round(time.time() - t0, 2),
+                "title": title,
+                "dur": dur,
+                "v_url": v_u[:120],
+                "a_url": a_u[:120],
+            })
+        except Exception as exc:
+            return jsonify({"ok": False, "mode": "invidious", "err": str(exc)[:400]})
+
     logs: List[str] = []
 
     class CapLog:
@@ -254,7 +424,6 @@ def api_diag():
     opts["quiet"] = False
     opts["verbose"] = True
     opts["logger"] = CapLog()
-    opts["remote_components"] = ["ejs:github"]
     if not use_cookie:
         opts.pop("cookiefile", None)
     if c_arg != "default":
@@ -275,7 +444,7 @@ def api_diag():
     return jsonify({
         "yt_dlp": getattr(yt_dlp.version, "__version__", "?"),
         "deno": deno_path,
-        "has_cookie": has_cookie,
+        "has_cookie": bool(use_cookie and has_cookie),
         "client": c_arg,
         "result": res,
         "logs": logs[-35:],
@@ -386,7 +555,7 @@ def extract_media_streams(url_or_q: str) -> Tuple[str, str, str, int, str]:
     )
     has_cookie = os.path.isfile(COOKIE_PATH) and os.path.getsize(COOKIE_PATH) > 32
 
-    # Thu lan luot: (1) android_vr cuc nhanh tren 0.1 CPU & it bi chan bot, (2) mac dinh / cookies
+    # Thu lan luot: (1) yt-dlp (co bgutil PO token + cookies neu co), (2) mweb/tv khong cookies, (3) Invidious proxy fallback
     attempts: List[Dict] = []
     if has_cookie:
         o1 = base_ydl_opts()
@@ -396,13 +565,8 @@ def extract_media_streams(url_or_q: str) -> Tuple[str, str, str, int, str]:
     o_fast = base_ydl_opts()
     o_fast.pop("cookiefile", None)
     o_fast["format"] = fmt
-    o_fast["extractor_args"] = {"youtube": {"player_client": ["android_vr", "tv"]}}
+    o_fast["extractor_args"] = {"youtube": {"player_client": ["mweb", "android_vr", "tv"]}}
     attempts.append(o_fast)
-
-    if not has_cookie:
-        o_def = base_ydl_opts()
-        o_def["format"] = fmt
-        attempts.append(o_def)
 
     last_err: Optional[Exception] = None
     for opts in attempts:
@@ -432,6 +596,13 @@ def extract_media_streams(url_or_q: str) -> Tuple[str, str, str, int, str]:
         except Exception as exc:
             last_err = exc
             continue
+
+    try:
+        res = extract_invidious_streams(url_or_q)
+        STREAM_CACHE[target] = (time.time(), res)
+        return res
+    except Exception as inv_exc:
+        last_err = inv_exc
 
     raise RuntimeError(str(last_err) if last_err else "Stream extraction failed")
 
@@ -468,8 +639,9 @@ def stream_muxed():
         return "Missing url", 400
 
     def generate() -> Iterator[bytes]:
-        # Tra HTTP 200 & goi khoi dong NGAY TUC THI (<10ms) de ESP32 va Render Proxy khong bao gio Timeout!
-        yield make_packet(PKT_CMD, b"NOP")
+        # Tra HTTP 200 & goi khoi dong NGAY TUC THI (>600 bytes) de xa bo dem Proxy Render & ESP32 nhan ngay!
+        nop_burst = make_packet(PKT_CMD, b"NOP") * 64
+        yield nop_burst
 
         res_box: List[Optional[Tuple[str, str, str, int, str]]] = [None]
         err_box: List[Optional[str]] = [None]
@@ -485,9 +657,9 @@ def stream_muxed():
 
         threading.Thread(target=_resolve_bg, daemon=True).start()
 
-        # Giu ket noi song moi 2 giay trong luc yt-dlp giai ma tren CPU Free cua Render
-        while not done_evt.wait(timeout=2.0):
-            yield make_packet(PKT_CMD, b"NOP")
+        # Giu ket noi song moi 1.5 giay trong luc giai ma tren CPU Free cua Render
+        while not done_evt.wait(timeout=1.5):
+            yield nop_burst
 
         if err_box[0] or not res_box[0]:
             msg = to_ascii_vn(err_box[0] or "Loi lay luong YouTube")[:38]
@@ -500,7 +672,10 @@ def stream_muxed():
         yield make_packet(PKT_CMD, f"DUR:{duration}".encode("utf-8"))
 
         ss_args = ["-ss", f"{start_sec:.1f}"] if start_sec > 0.2 else []
-        net_args = ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"]
+        net_args = [
+            "-user_agent", "Mozilla/5.0",
+            "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
+        ]
 
         jpg_queue: "queue.Queue[bytes]" = queue.Queue(maxsize=6)
         stop_evt = threading.Event()
