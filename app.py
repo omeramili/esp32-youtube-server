@@ -187,16 +187,11 @@ def to_ascii_vn(text: str) -> str:
 
 
 _WARP_CACHE: Tuple[float, str] = (0.0, "")
+_WARP_LOCK = threading.Lock()
+_WARP_PROC: Optional[subprocess.Popen] = None
 
 
-def get_warp_proxy() -> str:
-    """Return http://127.0.0.1:40001 if local wireproxy WARP tunnel is active and passing traffic."""
-    global _WARP_CACHE
-    now = time.time()
-    ts, cached_p = _WARP_CACHE
-    if now - ts < 120:
-        return cached_p
-    proxy = ""
+def _probe_warp_once() -> bool:
     try:
         from curl_cffi import requests as cf_req
         r = cf_req.get(
@@ -204,12 +199,75 @@ def get_warp_proxy() -> str:
             proxies={"http": "http://127.0.0.1:40001", "https": "http://127.0.0.1:40001"},
             timeout=3,
         )
-        if r.status_code == 200 and "warp=on" in r.text:
-            proxy = "http://127.0.0.1:40001"
+        return r.status_code == 200 and "warp=on" in r.text
+    except Exception:
+        return False
+
+
+def _ensure_warp_process() -> bool:
+    global _WARP_PROC
+    if os.name != "posix" or not shutil.which("wireproxy"):
+        return False
+    conf_path = "/tmp/wireproxy.conf"
+    if not os.path.isfile(conf_path) and shutil.which("wgcf"):
+        try:
+            subprocess.run(["wgcf", "register", "--accept-tos"], cwd="/tmp", stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+            subprocess.run(["wgcf", "generate"], cwd="/tmp", stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+            prof = "/tmp/wgcf-profile.conf"
+            if os.path.isfile(prof):
+                with open(prof, "r", encoding="utf-8") as f:
+                    txt = f.read()
+                if "PersistentKeepalive" not in txt:
+                    txt += "\nPersistentKeepalive = 20\n"
+                txt += "\n[Socks5]\nBindAddress = 127.0.0.1:40000\n[http]\nBindAddress = 127.0.0.1:40001\n"
+                with open(conf_path, "w", encoding="utf-8") as f:
+                    f.write(txt)
+        except Exception:
+            return False
+    if not os.path.isfile(conf_path):
+        return False
+    try:
+        if _WARP_PROC is not None and _WARP_PROC.poll() is None:
+            _WARP_PROC.kill()
+        else:
+            subprocess.run(["pkill", "-x", "wireproxy"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except Exception:
         pass
-    _WARP_CACHE = (now, proxy)
-    return proxy
+    try:
+        _WARP_PROC = subprocess.Popen(
+            ["wireproxy", "-c", conf_path],
+            cwd="/tmp",
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except Exception:
+        return False
+    for _ in range(8):
+        time.sleep(0.5)
+        if _probe_warp_once():
+            return True
+    return False
+
+
+def get_warp_proxy() -> str:
+    """Return http://127.0.0.1:40001 if local wireproxy WARP tunnel is active and passing traffic."""
+    global _WARP_CACHE
+    now = time.time()
+    ts, cached_p = _WARP_CACHE
+    ttl = 45 if cached_p else 10
+    if now - ts < ttl:
+        return cached_p
+    with _WARP_LOCK:
+        ts, cached_p = _WARP_CACHE
+        if time.time() - ts < (45 if cached_p else 10):
+            return cached_p
+        ok = _probe_warp_once()
+        if not ok:
+            ok = _ensure_warp_process()
+        proxy = "http://127.0.0.1:40001" if ok else ""
+        _WARP_CACHE = (time.time(), proxy)
+        return proxy
 
 
 def base_ydl_opts(use_proxy: bool = True) -> Dict:
@@ -656,7 +714,7 @@ def extract_media_streams(url_or_q: str) -> Tuple[str, str, str, int, str]:
 
     now = time.time()
     cached = STREAM_CACHE.get(target)
-    if cached and (now - cached[0] < 1200):
+    if cached and (now - cached[0] < 180):
         return cached[1]
 
     fmt = (
@@ -984,7 +1042,12 @@ def stream_muxed():
                     except queue.Empty:
                         break
 
-            yield make_packet(PKT_CMD, b"EOF")
+            if blocks_sent == 0:
+                STREAM_CACHE.pop(q.strip(), None)
+                STREAM_CACHE.pop(f"ytsearch1:{q.strip()}", None)
+                yield make_packet(PKT_CMD, b"ERR:Loi nguon video, thu lai")
+            else:
+                yield make_packet(PKT_CMD, b"EOF")
         finally:
             stop_evt.set()
             if proc is not None:
