@@ -186,7 +186,33 @@ def to_ascii_vn(text: str) -> str:
     return "".join(ch if 0x20 <= ord(ch) <= 0x7E else " " for ch in s).strip()
 
 
-def base_ydl_opts() -> Dict:
+_WARP_CACHE: Tuple[float, str] = (0.0, "")
+
+
+def get_warp_proxy() -> str:
+    """Return http://127.0.0.1:40001 if local wireproxy WARP tunnel is active and passing traffic."""
+    global _WARP_CACHE
+    now = time.time()
+    ts, cached_p = _WARP_CACHE
+    if now - ts < 120:
+        return cached_p
+    proxy = ""
+    try:
+        from curl_cffi import requests as cf_req
+        r = cf_req.get(
+            "https://www.cloudflare.com/cdn-cgi/trace",
+            proxies={"http": "http://127.0.0.1:40001", "https": "http://127.0.0.1:40001"},
+            timeout=3,
+        )
+        if r.status_code == 200 and "warp=on" in r.text:
+            proxy = "http://127.0.0.1:40001"
+    except Exception:
+        pass
+    _WARP_CACHE = (now, proxy)
+    return proxy
+
+
+def base_ydl_opts(use_proxy: bool = True) -> Dict:
     opts: Dict = {
         "quiet": True,
         "no_warnings": True,
@@ -197,6 +223,10 @@ def base_ydl_opts() -> Dict:
     }
     if os.path.isfile(COOKIE_PATH) and os.path.getsize(COOKIE_PATH) > 32:
         opts["cookiefile"] = COOKIE_PATH
+    if use_proxy:
+        wp = get_warp_proxy()
+        if wp:
+            opts["proxy"] = wp
     return opts
 
 
@@ -208,9 +238,11 @@ def _http_get(url: str, timeout: int = 7, headers: Optional[Dict[str, str]] = No
     }
     if headers:
         hdrs.update(headers)
+    wp = get_warp_proxy()
     try:
         from curl_cffi import requests as cf_req
-        r = cf_req.get(url, headers=hdrs, impersonate="chrome", timeout=timeout)
+        proxies = {"http": wp, "https": wp} if wp else None
+        r = cf_req.get(url, headers=hdrs, impersonate="chrome", proxies=proxies, timeout=timeout)
         return r.status_code, r.content
     except Exception:
         req = urllib.request.Request(url, headers=hdrs)
@@ -418,6 +450,7 @@ def api_diag():
             return jsonify({
                 "ok": True,
                 "mode": "invidious",
+                "warp": get_warp_proxy(),
                 "elapsed": round(time.time() - t0, 2),
                 "title": title,
                 "dur": dur,
@@ -426,7 +459,7 @@ def api_diag():
                 "trace": trace,
             })
         except Exception as exc:
-            return jsonify({"ok": False, "mode": "invidious", "err": str(exc)[:400], "trace": trace})
+            return jsonify({"ok": False, "mode": "invidious", "warp": get_warp_proxy(), "err": str(exc)[:400], "trace": trace})
 
     logs: List[str] = []
 
@@ -462,6 +495,7 @@ def api_diag():
     return jsonify({
         "yt_dlp": getattr(yt_dlp.version, "__version__", "?"),
         "deno": deno_path,
+        "warp": get_warp_proxy(),
         "has_cookie": bool(use_cookie and has_cookie),
         "client": c_arg,
         "result": res,
@@ -690,10 +724,13 @@ def stream_muxed():
         yield make_packet(PKT_CMD, f"DUR:{duration}".encode("utf-8"))
 
         ss_args = ["-ss", f"{start_sec:.1f}"] if start_sec > 0.2 else []
+        wp = get_warp_proxy()
         net_args = [
-            "-user_agent", "Mozilla/5.0",
+            "-user_agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
             "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
         ]
+        if wp:
+            net_args = ["-http_proxy", wp, *net_args]
 
         jpg_queue: "queue.Queue[bytes]" = queue.Queue(maxsize=6)
         stop_evt = threading.Event()
