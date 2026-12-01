@@ -379,7 +379,17 @@ def extract_invidious_streams(url_or_q: str, trace: Optional[List[str]] = None) 
             v_proxy = f"{host}/latest_version?id={vid}&itag={v_itag}&local=true" if v_itag else ""
 
             if a_proxy and _probe_stream_ok(a_proxy):
-                v_final = v_proxy if (v_proxy and _probe_stream_ok(v_proxy)) else (v_cand.get("url") or a_proxy if v_cand else a_proxy)
+                v_final = ""
+                for v_pref in ("133", "134", "242", "160", "243", "278"):
+                    vc = next((x for x in af if str(x.get("itag")) == v_pref), None)
+                    if not vc:
+                        continue
+                    vp = f"{host}/latest_version?id={vid}&itag={v_pref}&local=true"
+                    if _probe_stream_ok(vp):
+                        v_final = vp
+                        break
+                if not v_final:
+                    v_final = ""
                 return (title, v_final, a_proxy, duration, thumb)
 
             a_direct = a_cand.get("url") or ""
@@ -738,10 +748,11 @@ def stream_muxed():
         proc: Optional[subprocess.Popen] = None
 
         try:
-            if vmode == "audio":
-                # Chế độ siêu tiết kiệm sóng: gửi ảnh bìa màu 160x80 + luồng nhạc ADPCM
+            eff_audio_only = (vmode == "audio") or (not v_url)
+            if eff_audio_only:
+                # Che do sieu tiet kiem song: gui anh bia mau 160x80 + luong nhac ADPCM
                 thumb_jpg = fetch_thumbnail_jpeg(thumb_url)
-                if thumb_jpg and len(thumb_jpg) < 16000:
+                if thumb_jpg and len(thumb_jpg) < 4088:
                     yield make_packet(PKT_JPEG, thumb_jpg)
 
                 ff_cmd = [
@@ -780,7 +791,7 @@ def stream_muxed():
                                         break
                                     frame = bytes(buf[: eoi + 2])
                                     del buf[: eoi + 2]
-                                    if 64 < len(frame) <= 15000:
+                                    if 64 < len(frame) <= 4088:
                                         if jpg_queue.full():
                                             try:
                                                 jpg_queue.get_nowait()
@@ -807,7 +818,7 @@ def stream_muxed():
                         *ss_args, *net_args, "-i", v_url,
                         "-map", "0:a:0", "-ac", "1", "-ar", "22050", "-f", "s16le", "pipe:1",
                         "-map", "0:v:0", "-vf", vf_str, "-r", str(fps),
-                        "-pix_fmt", "yuvj420p", "-q:v", "8", "-f", "image2pipe", "-vcodec", "mjpeg",
+                        "-pix_fmt", "yuvj420p", "-q:v", "11", "-f", "image2pipe", "-vcodec", "mjpeg",
                         f"tcp://127.0.0.1:{v_port}",
                     ]
                 else:
@@ -817,7 +828,7 @@ def stream_muxed():
                         *ss_args, *net_args, "-i", a_url,
                         "-map", "1:a:0", "-ac", "1", "-ar", "22050", "-f", "s16le", "pipe:1",
                         "-map", "0:v:0", "-vf", vf_str, "-r", str(fps),
-                        "-pix_fmt", "yuvj420p", "-q:v", "8", "-f", "image2pipe", "-vcodec", "mjpeg",
+                        "-pix_fmt", "yuvj420p", "-q:v", "11", "-f", "image2pipe", "-vcodec", "mjpeg",
                         f"tcp://127.0.0.1:{v_port}",
                     ]
 
@@ -834,7 +845,7 @@ def stream_muxed():
             # 2204 samples @ 22050 Hz = ~100ms per audio block (4408 bytes PCM -> 1106 bytes ADPCM)
             AUDIO_CHUNK_BYTES = 4408
             blocks_sent = 0
-            thumb_repeat_bytes = fetch_thumbnail_jpeg(thumb_url) if vmode == "audio" else None
+            thumb_repeat_bytes = fetch_thumbnail_jpeg(thumb_url) if eff_audio_only else None
 
             stdout = proc.stdout
             while stdout is not None:
@@ -847,8 +858,8 @@ def stream_muxed():
                 yield make_packet(PKT_AUDIO_ADPCM, adpcm_payload)
                 blocks_sent += 1
 
-                if vmode == "audio":
-                    if thumb_repeat_bytes and blocks_sent % 50 == 0 and len(thumb_repeat_bytes) < 16000:
+                if eff_audio_only:
+                    if thumb_repeat_bytes and blocks_sent % 50 == 0 and len(thumb_repeat_bytes) < 4088:
                         yield make_packet(PKT_JPEG, thumb_repeat_bytes)
                 else:
                     # Đẩy các khung hình JPEG tương ứng với mốc thời gian này (tối đa 3 khung/lần)
