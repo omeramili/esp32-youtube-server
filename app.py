@@ -18,6 +18,7 @@ import socket
 import struct
 import subprocess
 import threading
+import time
 import unicodedata
 from typing import Dict, Iterator, List, Optional, Tuple
 
@@ -315,36 +316,74 @@ def api_resolve():
         return jsonify({"ok": False, "error": str(exc)}), 500
 
 
+STREAM_CACHE: Dict[str, Tuple[float, Tuple[str, str, str, int, str]]] = {}
+
+
 def extract_media_streams(url_or_q: str) -> Tuple[str, str, str, int, str]:
     target = url_or_q.strip()
     if not (target.startswith("http://") or target.startswith("https://") or "youtu" in target):
         target = f"ytsearch1:{target}"
 
-    opts = base_ydl_opts()
-    opts["format"] = (
+    now = time.time()
+    cached = STREAM_CACHE.get(target)
+    if cached and (now - cached[0] < 1200):
+        return cached[1]
+
+    fmt = (
         "best[height<=360][acodec!=none][vcodec!=none]/"
         "best[height<=480][acodec!=none][vcodec!=none]/"
         "bestvideo[height<=360]+bestaudio/best"
     )
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(target, download=False)
-        if "entries" in info:
-            entries = [e for e in (info.get("entries") or []) if e]
-            if not entries:
-                raise RuntimeError("Video not found")
-            info = entries[0]
+    has_cookie = os.path.isfile(COOKIE_PATH) and os.path.getsize(COOKIE_PATH) > 32
 
-        title = info.get("title") or "YouTube"
-        duration = int(info.get("duration") or 0)
-        thumb = info.get("thumbnail") or ""
-        if "requested_formats" in info and info["requested_formats"]:
-            rf = info["requested_formats"]
-            v_url = rf[0].get("url", "")
-            a_url = rf[1].get("url", v_url) if len(rf) > 1 else v_url
-        else:
-            v_url = info.get("url", "")
-            a_url = v_url
-        return title, v_url, a_url, duration, thumb
+    # Thu lan luot: (1) android_vr cuc nhanh tren 0.1 CPU & it bi chan bot, (2) mac dinh / cookies
+    attempts: List[Dict] = []
+    if has_cookie:
+        o1 = base_ydl_opts()
+        o1["format"] = fmt
+        attempts.append(o1)
+
+    o_fast = base_ydl_opts()
+    o_fast.pop("cookiefile", None)
+    o_fast["format"] = fmt
+    o_fast["extractor_args"] = {"youtube": {"player_client": ["android_vr", "tv"]}}
+    attempts.append(o_fast)
+
+    if not has_cookie:
+        o_def = base_ydl_opts()
+        o_def["format"] = fmt
+        attempts.append(o_def)
+
+    last_err: Optional[Exception] = None
+    for opts in attempts:
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(target, download=False)
+                if "entries" in info:
+                    entries = [e for e in (info.get("entries") or []) if e]
+                    if not entries:
+                        raise RuntimeError("Video not found")
+                    info = entries[0]
+
+                title = info.get("title") or "YouTube"
+                duration = int(info.get("duration") or 0)
+                thumb = info.get("thumbnail") or ""
+                if "requested_formats" in info and info["requested_formats"]:
+                    rf = info["requested_formats"]
+                    v_url = rf[0].get("url", "")
+                    a_url = rf[1].get("url", v_url) if len(rf) > 1 else v_url
+                else:
+                    v_url = info.get("url", "")
+                    a_url = v_url
+                if v_url:
+                    res = (title, v_url, a_url, duration, thumb)
+                    STREAM_CACHE[target] = (time.time(), res)
+                    return res
+        except Exception as exc:
+            last_err = exc
+            continue
+
+    raise RuntimeError(str(last_err) if last_err else "Stream extraction failed")
 
 
 def fetch_thumbnail_jpeg(thumb_url: str) -> Optional[bytes]:
@@ -371,22 +410,42 @@ def fetch_thumbnail_jpeg(thumb_url: str) -> Optional[bytes]:
 @app.route("/stream", methods=["GET"])
 def stream_muxed():
     q = (request.args.get("url") or request.args.get("q") or "").strip()
-    fps = min(20, max(6, int(request.args.get("fps") or 12)))
+    fps = min(20, max(6, int(request.args.get("fps") or 10)))
     vmode = (request.args.get("vmode") or "video").strip().lower()  # "video" or "audio"
     start_sec = max(0.0, float(request.args.get("ss") or 0.0))
 
     if not q:
         return "Missing url", 400
 
-    try:
-        title, v_url, a_url, duration, thumb_url = extract_media_streams(q)
-    except Exception as exc:
-        err_pkt = make_packet(PKT_CMD, f"ERR:{to_ascii_vn(str(exc))[:40]}".encode("utf-8"))
-        return Response(err_pkt, mimetype="application/octet-stream")
-
-    ascii_title = to_ascii_vn(title)[:48]
-
     def generate() -> Iterator[bytes]:
+        # Tra HTTP 200 & goi khoi dong NGAY TUC THI (<10ms) de ESP32 va Render Proxy khong bao gio Timeout!
+        yield make_packet(PKT_CMD, b"NOP")
+
+        res_box: List[Optional[Tuple[str, str, str, int, str]]] = [None]
+        err_box: List[Optional[str]] = [None]
+        done_evt = threading.Event()
+
+        def _resolve_bg() -> None:
+            try:
+                res_box[0] = extract_media_streams(q)
+            except Exception as exc:
+                err_box[0] = str(exc)
+            finally:
+                done_evt.set()
+
+        threading.Thread(target=_resolve_bg, daemon=True).start()
+
+        # Giu ket noi song moi 2 giay trong luc yt-dlp giai ma tren CPU Free cua Render
+        while not done_evt.wait(timeout=2.0):
+            yield make_packet(PKT_CMD, b"NOP")
+
+        if err_box[0] or not res_box[0]:
+            msg = to_ascii_vn(err_box[0] or "Loi lay luong YouTube")[:38]
+            yield make_packet(PKT_CMD, f"ERR:{msg}".encode("utf-8"))
+            return
+
+        title, v_url, a_url, duration, thumb_url = res_box[0]
+        ascii_title = to_ascii_vn(title)[:48]
         yield make_packet(PKT_CMD, f"TITLE:{ascii_title}".encode("utf-8"))
         yield make_packet(PKT_CMD, f"DUR:{duration}".encode("utf-8"))
 
@@ -536,7 +595,10 @@ def stream_muxed():
                 except Exception:
                     pass
 
-    return Response(generate(), mimetype="application/octet-stream")
+    resp = Response(generate(), mimetype="application/octet-stream")
+    resp.headers["Cache-Control"] = "no-cache, no-transform"
+    resp.headers["X-Accel-Buffering"] = "no"
+    return resp
 
 
 if __name__ == "__main__":
