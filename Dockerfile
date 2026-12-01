@@ -7,7 +7,7 @@ RUN apt-get update && \
 WORKDIR /app
 
 COPY requirements.txt /app/requirements.txt
-RUN pip install --no-cache-dir -U pip yt-dlp flask gunicorn
+RUN pip install --no-cache-dir -U pip "yt-dlp[default]" flask gunicorn
 
 COPY app.py /app/app.py
 
