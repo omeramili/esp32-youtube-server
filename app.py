@@ -232,6 +232,33 @@ button{{background:#cc0000;border:none;font-weight:bold;cursor:pointer}}
 </body></html>"""
 
 
+@app.route("/api/diag", methods=["GET"])
+def api_diag():
+    q = (request.args.get("q") or "https://www.youtube.com/watch?v=jNQXAC9IVRw").strip()
+    has_cookie = os.path.isfile(COOKIE_PATH) and os.path.getsize(COOKIE_PATH) > 32
+    deno_path = shutil.which("deno")
+    results = {}
+    for label, client in [("android_vr", ["android_vr"]), ("web", ["web"]), ("tv", ["tv"]), ("default", None)]:
+        opts = base_ydl_opts()
+        opts["quiet"] = False
+        opts["verbose"] = True
+        if client:
+            opts.pop("cookiefile", None)
+            opts["extractor_args"] = {"youtube": {"player_client": client}}
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(q, download=False)
+                results[label] = {"ok": True, "title": info.get("title"), "formats": len(info.get("formats") or [])}
+        except Exception as exc:
+            results[label] = {"ok": False, "err": str(exc)[:300]}
+    return jsonify({
+        "yt_dlp": getattr(yt_dlp.version, "__version__", "?"),
+        "deno": deno_path,
+        "has_cookie": has_cookie,
+        "results": results,
+    })
+
+
 @app.route("/api/cookies", methods=["POST"])
 def save_cookies():
     pin = (request.form.get("pin") or "").strip()
